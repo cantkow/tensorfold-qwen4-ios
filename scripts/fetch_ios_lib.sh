@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-TAG="${1:-v0.3.0}"
-REPO="${TF_IOS_REPO:-BobClawblaw/tensorfold-qwen4-ios}"
+TAG="${1:-v0.4.0}"
+REPO="${TF_IOS_REPO:-cantkow/tensorfold-qwen4-ios}"
 OUT_DIR="$ROOT_DIR/build/ios-lib"
 OUT_LIB="$OUT_DIR/libtensorfold_qwen4_ios.a"
 mkdir -p "$OUT_DIR"

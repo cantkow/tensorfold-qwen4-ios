@@ -101,6 +101,22 @@ struct LocalModelInfo: Identifiable {
     let hasVisionShard: Bool
 }
 
+struct LanPackInfo: Identifiable, Decodable {
+    var id: String { name }
+    let name: String
+    let total_bytes: UInt64
+    let file_count: Int
+    let has_vision: Bool
+    let format: String
+}
+
+struct HfPackPreset: Identifiable {
+    var id: String { repo }
+    let title: String
+    let subtitle: String
+    let repo: String
+}
+
 private let logger = Logger(subsystem: "org.bobclawblaw.tensorfold-qwen4", category: "Engine")
 
 private func cStringFromTuple<T>(_ tuple: T) -> String {
@@ -300,11 +316,31 @@ final class EngineManager: ObservableObject {
     @Published var currentContextPos: UInt32 = 0
     @Published var currentContextCapacity: UInt32 = 0
 
-    @Published var hfRepoId = "BobClawblaw/Qwen4-35B-A3B-Abliterated-v1-EXL3-2p5bpw-iOS"
-    @Published var downloadURLText = ""
+    @Published var hfRepoId = "BobClawblaw/Qwen4-35B-A3B-FITQ2-3bpw-iOS"
+    @Published var downloadURLText = "" { didSet { persistSettings() } }
     @Published var isDownloading = false
     @Published var downloadProgress: Double = 0
     @Published var downloadStatus = ""
+    @Published var lanPacks: [LanPackInfo] = []
+    @Published var isFetchingLanPacks = false
+
+    let hfPresets: [HfPackPreset] = [
+        HfPackPreset(
+            title: "FITQ 2.0 3.0 bpw (Mixed fq2..fq4 + fq6, Vision)",
+            subtitle: "34.38 GiB - 10/10 logic, 49/50 GSM8K, 51/57 MMLU, 6/6 vision",
+            repo: "BobClawblaw/Qwen4-35B-A3B-FITQ2-3bpw-iOS"
+        ),
+        HfPackPreset(
+            title: "EXL3 2.5 bpw (Abliterated v1 + Q4, Vision)",
+            subtitle: "31.66 GiB - Fastest Metal 4 NAX (9/10 logic, 6/6 vision)",
+            repo: "BobClawblaw/Qwen4-35B-A3B-Abliterated-v1-EXL3-2p5bpw-iOS"
+        ),
+        HfPackPreset(
+            title: "EXL3 2.0 bpw (Abliterated v1 + Q4, Vision)",
+            subtitle: "29.79 GiB - Smallest Metal 4 NAX pack (9/10 thinking, 6/6 vision)",
+            repo: "BobClawblaw/Qwen4-35B-A3B-Abliterated-v1-EXL3-2bpw-iOS"
+        ),
+    ]
 
     private var handle: OpaquePointer?
     private var hasActiveConversation = false
@@ -333,6 +369,7 @@ final class EngineManager: ObservableObject {
         static let autoLoadLastModel = "tf.autoLoadLastModel"
         static let autoCompactEnabled = "tf.autoCompactEnabled"
         static let lastLoadedModelName = "tf.lastLoadedModelName"
+        static let lanServerURL = "tf.lanServerURL"
     }
 
     var documentsURL: URL {
@@ -401,6 +438,7 @@ final class EngineManager: ObservableObject {
         if d.object(forKey: PrefKey.autoLoadLastModel) != nil { autoLoadLastModel = d.bool(forKey: PrefKey.autoLoadLastModel) }
         if d.object(forKey: PrefKey.autoCompactEnabled) != nil { autoCompactEnabled = d.bool(forKey: PrefKey.autoCompactEnabled) }
         lastLoadedModelName = d.string(forKey: PrefKey.lastLoadedModelName)
+        if let lan = d.string(forKey: PrefKey.lanServerURL) { downloadURLText = lan }
     }
 
     private func persistSettings() {
@@ -417,6 +455,7 @@ final class EngineManager: ObservableObject {
         d.set(temperature, forKey: PrefKey.temperature)
         d.set(autoLoadLastModel, forKey: PrefKey.autoLoadLastModel)
         d.set(autoCompactEnabled, forKey: PrefKey.autoCompactEnabled)
+        d.set(downloadURLText, forKey: PrefKey.lanServerURL)
         if let name = lastLoadedModelName {
             d.set(name, forKey: PrefKey.lastLoadedModelName)
         }
@@ -717,14 +756,22 @@ final class EngineManager: ObservableObject {
             var count = 0
             var hasVis = false
             if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                var hasFitq = false
                 for f in files {
                     if f.lastPathComponent.hasPrefix("vision-") && f.pathExtension == "safetensors" {
                         hasVis = true
+                    }
+                    if f.lastPathComponent == "fitq_manifest.json" {
+                        hasFitq = true
                     }
                     if let sz = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
                         total += UInt64(sz)
                         count += 1
                     }
+                }
+                if !hasVis && hasFitq, let cfgText = try? String(contentsOf: cfg, encoding: .utf8),
+                   cfgText.contains("\"vision_config\"") {
+                    hasVis = true
                 }
             }
             found.append(LocalModelInfo(
@@ -737,6 +784,24 @@ final class EngineManager: ObservableObject {
             ))
         }
         localModels = found
+    }
+
+    func deleteLocalModel(_ model: LocalModelInfo) {
+        guard !isLoadingModel && !isGenerating else { return }
+        if loadedModelName == model.name {
+            unloadModel()
+        }
+        if lastLoadedModelName == model.name {
+            lastLoadedModelName = nil
+            UserDefaults.standard.removeObject(forKey: PrefKey.lastLoadedModelName)
+        }
+        do {
+            try FileManager.default.removeItem(at: model.path)
+            lastError = nil
+        } catch {
+            lastError = "Delete failed: \(error.localizedDescription)"
+        }
+        refreshLocalModels()
     }
 
     func unloadModel() {
@@ -1834,87 +1899,193 @@ final class EngineManager: ObservableObject {
         }
     }
 
-    func downloadPackFromLAN() {
-        guard !isDownloading else { return }
-        let baseStr = downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let manifestURL = URL(string: "\(baseStr)/manifest.json") else {
-            lastError = "Invalid server URL"
+    private func normalizedLanBaseURL() -> String? {
+        var base = downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+        if !base.contains("://") {
+            base = "http://\(base)"
+        }
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
+        return base
+    }
+
+    func fetchLanPacks() {
+        guard !isFetchingLanPacks else { return }
+        guard let baseStr = normalizedLanBaseURL(), let packsURL = URL(string: "\(baseStr)/packs.json") else {
+            lastError = "Invalid LAN server URL (example: http://<mac-ip>:8765)"
             return
         }
-        isDownloading = true
-        downloadProgress = 0
-        downloadStatus = "Fetching manifest.json..."
+        isFetchingLanPacks = true
         lastError = nil
-        UIApplication.shared.isIdleTimerDisabled = true
+        downloadStatus = "Connecting to \(baseStr)..."
 
-        Task.detached { [modelsRootURL] in
-            defer {
-                Task { @MainActor in
-                    UIApplication.shared.isIdleTimerDisabled = false
-                }
-            }
+        Task.detached {
             let cfg = URLSessionConfiguration.default
-            cfg.timeoutIntervalForRequest = 300
-            cfg.timeoutIntervalForResource = 7200
-            cfg.waitsForConnectivity = true
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 20
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             let session = URLSession(configuration: cfg)
             defer { session.finishTasksAndInvalidate() }
             do {
-                let (data, _) = try await session.data(from: manifestURL)
+                let (data, resp) = try await session.data(from: packsURL)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    throw NSError(domain: "LAN", code: 1, userInfo: [NSLocalizedDescriptionKey: "Server returned HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0) for /packs.json"])
+                }
+                struct PacksResp: Decodable { let packs: [LanPackInfo] }
+                let decoded = try JSONDecoder().decode(PacksResp.self, from: data)
+                await MainActor.run {
+                    self.lanPacks = decoded.packs
+                    self.isFetchingLanPacks = false
+                    self.downloadStatus = decoded.packs.isEmpty
+                        ? "Server responded, but no packs were listed."
+                        : "Found \(decoded.packs.count) LAN pack(s). Tap Download on any pack."
+                }
+            } catch {
+                await MainActor.run {
+                    self.isFetchingLanPacks = false
+                    self.lastError = "LAN browse failed: \(error.localizedDescription)"
+                    self.downloadStatus = "Could not reach \(baseStr)"
+                }
+            }
+        }
+    }
+
+    func downloadLanPack(_ pack: LanPackInfo) {
+        guard !isDownloading else { return }
+        guard let baseStr = normalizedLanBaseURL() else {
+            lastError = "Invalid LAN server URL"
+            return
+        }
+        let encodedPack = pack.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.name
+        guard let manifestURL = URL(string: "\(baseStr)/packs/\(encodedPack)/manifest.json") else {
+            lastError = "Invalid pack manifest URL"
+            return
+        }
+        downloadPackFromLANManifest(
+            manifestURL: manifestURL,
+            filesBaseURL: "\(baseStr)/packs/\(encodedPack)/files",
+            fallbackName: pack.name
+        )
+    }
+
+    func downloadPackFromLAN() {
+        guard !isDownloading else { return }
+        guard let baseStr = normalizedLanBaseURL(), let manifestURL = URL(string: "\(baseStr)/manifest.json") else {
+            lastError = "Invalid LAN server URL"
+            return
+        }
+        downloadPackFromLANManifest(
+            manifestURL: manifestURL,
+            filesBaseURL: "\(baseStr)/files",
+            fallbackName: "Qwen4-iOS"
+        )
+    }
+
+    private func downloadPackFromLANManifest(manifestURL: URL, filesBaseURL: String, fallbackName: String) {
+        isDownloading = true
+        downloadProgress = 0
+        downloadStatus = "Fetching manifest for \(fallbackName)..."
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        let rootURL = modelsRootURL
+
+        activeDownloadTask = Task.detached {
+            defer {
+                Task { @MainActor in
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.activeDownloadTask = nil
+                }
+            }
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 120
+            cfg.waitsForConnectivity = true
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            let metaSession = URLSession(configuration: cfg)
+            defer { metaSession.finishTasksAndInvalidate() }
+
+            do {
+                let (data, resp) = try await metaSession.data(from: manifestURL)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    throw NSError(domain: "LAN", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to fetch manifest (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))"])
+                }
                 struct PackFile: Decodable { let name: String; let size: UInt64 }
                 struct Manifest: Decodable { let model_name: String; let files: [PackFile] }
                 let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-                let destDir = modelsRootURL.appendingPathComponent(manifest.model_name, isDirectory: true)
+                let wanted = manifest.files.sorted { a, b in
+                    if (a.name == "config.json") != (b.name == "config.json") {
+                        return a.name != "config.json"
+                    }
+                    return a.size < b.size
+                }
+                guard !wanted.isEmpty else {
+                    throw NSError(domain: "LAN", code: 3, userInfo: [NSLocalizedDescriptionKey: "Empty manifest for \(manifest.model_name)"])
+                }
+
+                let destDir = rootURL.appendingPathComponent(manifest.model_name, isDirectory: true)
                 try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
 
-                let totalBytes = max(1, manifest.files.reduce(UInt64(0)) { $0 + $1.size })
+                let totalBytes = max(UInt64(1), wanted.reduce(UInt64(0)) { $0 + $1.size })
                 var doneBytes: UInt64 = 0
 
-                for (idx, item) in manifest.files.enumerated() {
+                for (idx, item) in wanted.enumerated() {
+                    try Task.checkCancellation()
                     let target = destDir.appendingPathComponent(item.name)
                     if let attrs = try? FileManager.default.attributesOfItem(atPath: target.path),
                        let existing = attrs[.size] as? UInt64, existing == item.size {
                         doneBytes += item.size
+                        let prog = min(1.0, Double(doneBytes) / Double(totalBytes))
+                        let doneGiB = Double(doneBytes) / giB
+                        let totGiB = Double(totalBytes) / giB
                         await MainActor.run {
-                            self.downloadProgress = Double(doneBytes) / Double(totalBytes)
-                            self.downloadStatus = "Skipped existing \(item.name) (\(idx + 1)/\(manifest.files.count))"
+                            self.downloadProgress = prog
+                            self.downloadStatus = String(format: "Verified %@ | %.2f / %.2f GiB (%d/%d)", item.name, doneGiB, totGiB, idx + 1, wanted.count)
                         }
                         continue
                     }
-                    let sizeMB = Double(item.size) / (1024.0 * 1024.0)
-                    await MainActor.run {
-                        self.downloadStatus = String(format: "Downloading %@ (%.0f MB, %d/%d)...", item.name, sizeMB, idx + 1, manifest.files.count)
-                    }
+
                     let encodedName = item.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.name
-                    let fileURL = URL(string: "\(baseStr)/files/\(encodedName)")!
-                    let (tmpURL, resp) = try await session.download(from: fileURL)
-                    guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                        throw NSError(domain: "Download", code: 1, userInfo: [NSLocalizedDescriptionKey: "HTTP error downloading \(item.name)"])
+                    guard let fileURL = URL(string: "\(filesBaseURL)/\(encodedName)") else {
+                        throw NSError(domain: "LAN", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid file URL for \(item.name)"])
                     }
-                    if FileManager.default.fileExists(atPath: target.path) {
-                        try FileManager.default.removeItem(at: target)
-                    }
-                    try FileManager.default.moveItem(at: tmpURL, to: target)
-                    doneBytes += item.size
+                    let actual = try await self.downloadFileWithResume(
+                        from: fileURL,
+                        target: target,
+                        expected: item.size,
+                        fileName: item.name,
+                        fileIndex: idx,
+                        fileCount: wanted.count,
+                        completedBaseBytes: doneBytes,
+                        totalBytes: totalBytes
+                    )
+                    doneBytes += actual
                     let doneGiB = Double(doneBytes) / giB
                     let totGiB = Double(totalBytes) / giB
                     await MainActor.run {
-                        self.downloadProgress = Double(doneBytes) / Double(totalBytes)
-                        self.downloadStatus = String(format: "Downloaded %.2f / %.2f GiB (%d/%d files)", doneGiB, totGiB, idx + 1, manifest.files.count)
+                        self.downloadProgress = min(1.0, Double(doneBytes) / Double(totalBytes))
+                        self.downloadStatus = String(format: "Downloaded %.2f / %.2f GiB (%d/%d files)", doneGiB, totGiB, idx + 1, wanted.count)
                     }
                 }
 
                 await MainActor.run {
                     self.isDownloading = false
                     self.downloadProgress = 1.0
-                    self.downloadStatus = "Downloaded \(manifest.model_name) (\(String(format: "%.2f GiB", Double(totalBytes) / giB)))"
+                    self.downloadStatus = "Downloaded \(manifest.model_name) (\(String(format: "%.2f GiB", Double(doneBytes) / giB)))"
                     self.refreshLocalModels()
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.isDownloading = false
+                    self.downloadStatus = "LAN download cancelled (partial progress kept for Range resume)"
                 }
             } catch {
                 await MainActor.run {
                     self.isDownloading = false
-                    self.lastError = "Download failed: \(error.localizedDescription)"
-                    self.downloadStatus = "Failed"
+                    self.lastError = "LAN download failed: \(error.localizedDescription)"
+                    self.downloadStatus = "Paused on error (tap Download to resume from last byte)"
                 }
             }
         }

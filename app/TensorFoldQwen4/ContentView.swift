@@ -1,6 +1,11 @@
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
+import UIKit
+
+private func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
 
 struct ContentView: View {
     @EnvironmentObject var engine: EngineManager
@@ -90,6 +95,7 @@ struct ProbeView: View {
 struct ModelsView: View {
     @EnvironmentObject var engine: EngineManager
     @EnvironmentObject var voice: VoiceManager
+    @FocusState private var isFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -183,13 +189,43 @@ struct ModelsView: View {
                                         .disabled(engine.isLoadingModel)
                                 }
                             }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    engine.deleteLocalModel(m)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                .disabled(engine.isLoadingModel || engine.isGenerating)
+                            }
                         }
                     }
                     Button("Refresh List") { engine.refreshLocalModels() }
                 }
 
                 Section("Download Model Pack from Hugging Face") {
+                    ForEach(engine.hfPresets) { preset in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title).font(.subheadline.bold())
+                                Text(preset.subtitle).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Select") {
+                                engine.hfRepoId = preset.repo
+                                isFieldFocused = false
+                                dismissKeyboard()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
                     TextField("owner/repo", text: $engine.hfRepoId)
+                        .focused($isFieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            isFieldFocused = false
+                            dismissKeyboard()
+                        }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     if engine.isDownloading {
@@ -202,6 +238,8 @@ struct ModelsView: View {
                     }
                     HStack {
                         Button("Download from Hugging Face") {
+                            isFieldFocused = false
+                            dismissKeyboard()
                             engine.downloadPackFromHuggingFace()
                         }
                         .buttonStyle(.borderedProminent)
@@ -214,10 +252,32 @@ struct ModelsView: View {
                     }
                 }
 
-                Section("Optional: LAN Pack Download") {
+                Section("LAN Pack Server (Fast Local Wi-Fi Transfer)") {
                     TextField("http://<mac-ip>:8765", text: $engine.downloadURLText)
+                        .focused($isFieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            isFieldFocused = false
+                            dismissKeyboard()
+                            engine.fetchLanPacks()
+                        }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    HStack {
+                        Button(engine.isFetchingLanPacks ? "Browsing..." : "Browse LAN Packs") {
+                            isFieldFocused = false
+                            dismissKeyboard()
+                            engine.fetchLanPacks()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(engine.isFetchingLanPacks || engine.downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if engine.isDownloading {
+                            Button("Cancel", role: .destructive) {
+                                engine.cancelDownload()
+                            }
+                        }
+                    }
                     if engine.isDownloading {
                         ProgressView(value: engine.downloadProgress)
                     }
@@ -226,10 +286,55 @@ struct ModelsView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    Button("Download Pack") {
-                        engine.downloadPackFromLAN()
+                    if !engine.lanPacks.isEmpty {
+                        ForEach(engine.lanPacks) { pack in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pack.name).font(.subheadline.bold())
+                                    Text(String(format: "%.2f GiB - %@ (%d files)%@", Double(pack.total_bytes) / (1024*1024*1024), pack.format, pack.file_count, pack.has_vision ? " - Vision" : ""))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                let installed = engine.localModels.contains { $0.name == pack.name }
+                                Button(installed ? "Resume/Verify" : "Download") {
+                                    isFieldFocused = false
+                                    dismissKeyboard()
+                                    engine.downloadLanPack(pack)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(engine.isDownloading)
+                            }
+                        }
+                    } else {
+                        Button("Download Default LAN Pack") {
+                            isFieldFocused = false
+                            dismissKeyboard()
+                            engine.downloadPackFromLAN()
+                        }
+                        .disabled(engine.isDownloading || engine.downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .disabled(engine.isDownloading || engine.downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if isFieldFocused {
+                        Button("Done") {
+                            isFieldFocused = false
+                            dismissKeyboard()
+                        }
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button {
+                        isFieldFocused = false
+                        dismissKeyboard()
+                    } label: {
+                        Label("Hide Keyboard", systemImage: "keyboard.chevron.compact.down")
+                    }
                 }
             }
             .navigationTitle("Models")
@@ -259,6 +364,7 @@ struct ChatView: View {
     @State private var copiedMessageId: UUID?
     @State private var isPinnedToBottom = true
     @State private var isUserScrolling = false
+    @FocusState private var isDraftFocused: Bool
 
     private var streamingScrollKey: Int {
         guard let last = engine.messages.last else { return 0 }
@@ -329,6 +435,8 @@ struct ChatView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button("Open Models Tab") {
+                            isDraftFocused = false
+                            dismissKeyboard()
                             engine.selectedTab = 1
                         }
                         .buttonStyle(.borderedProminent)
@@ -338,6 +446,10 @@ struct ChatView: View {
                     .background(Color.secondary.opacity(0.1))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding()
+                    .onTapGesture {
+                        isDraftFocused = false
+                        dismissKeyboard()
+                    }
                 }
 
                 ScrollViewReader { proxy in
@@ -487,6 +599,12 @@ struct ChatView: View {
                                 .id("chat-bottom")
                         }
                         .padding()
+                        .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            isDraftFocused = false
+                            dismissKeyboard()
+                        }
                     }
                     .scrollDismissesKeyboard(.interactively)
                     .onScrollPhaseChange { _, newPhase in
@@ -660,7 +778,27 @@ struct ChatView: View {
                     .accessibilityLabel("Chat History")
                 }
 
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button {
+                        isDraftFocused = false
+                        dismissKeyboard()
+                    } label: {
+                        Label("Hide Keyboard", systemImage: "keyboard.chevron.compact.down")
+                    }
+                }
+
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if isDraftFocused {
+                        Button {
+                            isDraftFocused = false
+                            dismissKeyboard()
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                        }
+                        .accessibilityLabel("Hide Keyboard")
+                    }
+
                     Button {
                         voice.stopSpeaking()
                         engine.startNewChat(saveCurrent: true)
@@ -852,6 +990,7 @@ struct ChatView: View {
                 text: $draft,
                 axis: .vertical
             )
+            .focused($isDraftFocused)
             .textFieldStyle(.roundedBorder)
             .lineLimit(1...4)
             .submitLabel(.send)
@@ -915,6 +1054,8 @@ struct ChatView: View {
     }
 
     private func sendCurrentDraft() {
+        isDraftFocused = false
+        dismissKeyboard()
         if voice.isListening {
             voice.stopListening(triggerFinal: false)
         }
