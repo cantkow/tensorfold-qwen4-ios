@@ -117,6 +117,46 @@ struct HfPackPreset: Identifiable {
     let repo: String
 }
 
+struct FoldDisplayMetrics: Equatable, Sendable {
+    var width: CGFloat = 0
+    var height: CGFloat = 0
+    var divisionRect: CGRect = .zero
+    var occlusionCount: Int = 0
+
+    static let empty = FoldDisplayMetrics()
+
+    var isWideCanvas: Bool {
+        width >= 600
+    }
+
+    var hasVerticalFold: Bool {
+        divisionRect.width > 0 && divisionRect.height > divisionRect.width
+            && divisionRect.minX > 140 && divisionRect.maxX < (width - 140)
+    }
+
+    var hasHorizontalFold: Bool {
+        divisionRect.height > 0 && divisionRect.width > divisionRect.height
+            && divisionRect.minY > 140 && divisionRect.maxY < (height - 140)
+    }
+
+    var postureDescription: String {
+        if hasVerticalFold { return "Dual-Pane Book (Vertical Fold)" }
+        if hasHorizontalFold { return "Tabletop / Flex (Horizontal Fold)" }
+        if isWideCanvas { return "Inner Wide Display" }
+        return "Outer / Compact Display"
+    }
+
+    var idealSidebarWidth: CGFloat {
+        if hasVerticalFold {
+            return min(max(240, divisionRect.minX), 380)
+        }
+        if width > 0 {
+            return min(max(260, (width * 0.32).rounded()), 340)
+        }
+        return 280
+    }
+}
+
 private let logger = Logger(subsystem: "org.bobclawblaw.tensorfold-qwen4", category: "Engine")
 
 private func cStringFromTuple<T>(_ tuple: T) -> String {
@@ -307,6 +347,10 @@ final class EngineManager: ObservableObject {
     @Published var activeThreadId: UUID = UUID()
     @Published var compactedSummary: String = ""
     @Published var messages: [ChatMessage] = []
+    @Published var composerDraft: String = ""
+    @Published var composerImage: UIImage? = nil
+    @Published var composerDocument: AttachedDocument? = nil
+    @Published var displayMetrics: FoldDisplayMetrics = .empty
     @Published var isGenerating = false
     @Published var statusBanner = ""
     @Published var enableThinking = false { didSet { persistSettings() } }

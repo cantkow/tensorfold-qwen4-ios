@@ -9,24 +9,262 @@ private func dismissKeyboard() {
 
 struct ContentView: View {
     @EnvironmentObject var engine: EngineManager
+    @EnvironmentObject var voice: VoiceManager
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    private var useDualPaneLayout: Bool {
+        horizontalSizeClass == .regular || engine.displayMetrics.isWideCanvas
+    }
+
+    private static func measureDisplay(_ proxy: GeometryProxy) -> FoldDisplayMetrics {
+        let w = proxy.size.width.rounded()
+        let h = proxy.size.height.rounded()
+        var divRect: CGRect = .zero
+        var occCount = 0
+        if #available(iOS 27.1, *) {
+            if let div = proxy.reservedRegions(kind: .division).first(where: { $0.isActive }) {
+                divRect = div.frame.integral
+            }
+            occCount = proxy.reservedRegions(kind: .occlusion).filter(\.isActive).count
+        }
+        return FoldDisplayMetrics(width: w, height: h, divisionRect: divRect, occlusionCount: occCount)
+    }
 
     var body: some View {
-        TabView(selection: $engine.selectedTab) {
-            ProbeView()
-                .tabItem { Label("Probe", systemImage: "cpu") }
-                .tag(0)
-            ModelsView()
-                .tabItem { Label("Models", systemImage: "externaldrive") }
-                .tag(1)
-            ChatView()
-                .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
-                .tag(2)
+        Group {
+            if useDualPaneLayout {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    DuoSidebarView()
+                        .navigationSplitViewColumnWidth(
+                            min: 240,
+                            ideal: engine.displayMetrics.idealSidebarWidth,
+                            max: 380
+                        )
+                } detail: {
+                    switch engine.selectedTab {
+                    case 0:
+                        ProbeView()
+                    case 1:
+                        ModelsView()
+                    default:
+                        ChatView(isDualPane: true)
+                    }
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                TabView(selection: $engine.selectedTab) {
+                    ProbeView()
+                        .tabItem { Label("Probe", systemImage: "cpu") }
+                        .tag(0)
+                    ModelsView()
+                        .tabItem { Label("Models", systemImage: "externaldrive") }
+                        .tag(1)
+                    ChatView(isDualPane: false)
+                        .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                        .tag(2)
+                }
+            }
         }
+        .onGeometryChange(for: FoldDisplayMetrics.self) { proxy in
+            Self.measureDisplay(proxy)
+        } action: { newMetrics in
+            if engine.displayMetrics != newMetrics {
+                engine.displayMetrics = newMetrics
+            }
+        }
+    }
+}
+
+struct DuoSidebarView: View {
+    @EnvironmentObject var engine: EngineManager
+    @EnvironmentObject var voice: VoiceManager
+    @State private var searchText = ""
+
+    private var filteredThreads: [ChatThread] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return engine.threads }
+        return engine.threads.filter { thread in
+            if thread.title.lowercased().contains(q) { return true }
+            return thread.messages.contains { $0.content.lowercased().contains(q) }
+        }
+    }
+
+    private var contextFillFraction: Double {
+        guard engine.currentContextCapacity > 0 else { return 0 }
+        return min(1.0, Double(engine.currentContextPos) / Double(engine.currentContextCapacity))
+    }
+
+    var body: some View {
+        List {
+            Section("Workspace") {
+                sidebarNavRow(
+                    title: "Chat",
+                    icon: "bubble.left.and.bubble.right",
+                    badge: engine.isGenerating ? "Live" : (engine.loadedModelName != nil ? "Ready" : nil),
+                    tag: 2
+                )
+                sidebarNavRow(
+                    title: "Models",
+                    icon: "externaldrive",
+                    badge: engine.localModels.isEmpty ? nil : "\(engine.localModels.count)",
+                    tag: 1
+                )
+                sidebarNavRow(
+                    title: "Probe & Display",
+                    icon: "cpu",
+                    badge: engine.displayMetrics.hasVerticalFold ? "Book" : (engine.displayMetrics.hasHorizontalFold ? "Flex" : nil),
+                    tag: 0
+                )
+            }
+
+            Section("Engine Status") {
+                if let loaded = engine.loadedModelName {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(engine.isGenerating ? Color.orange : Color.green)
+                                .frame(width: 8, height: 8)
+                            Text(loaded)
+                                .font(.caption.bold())
+                                .lineLimit(2)
+                        }
+                        if engine.currentContextCapacity > 0 {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ProgressView(value: contextFillFraction)
+                                    .tint(contextFillFraction >= 0.85 ? Color.red : (contextFillFraction >= 0.65 ? Color.orange : Color.blue))
+                                Text("KV \(engine.currentContextPos) / \(engine.currentContextCapacity) tok\(engine.modelHasVision ? " - Vision" : "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    Button {
+                        engine.selectedTab = 1
+                    } label: {
+                        Label("Load a Model Pack", systemImage: "square.and.arrow.down")
+                            .font(.subheadline)
+                    }
+                }
+            }
+
+            Section("Conversations") {
+                if filteredThreads.isEmpty {
+                    Text(searchText.isEmpty ? "Start chatting and threads will save here." : "No matching chats.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredThreads) { thread in
+                        let isActive = thread.id == engine.activeThreadId && engine.selectedTab == 2
+                        Button {
+                            voice.stopSpeaking()
+                            engine.selectThread(thread)
+                            engine.selectedTab = 2
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(thread.title)
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(isActive ? Color.blue : Color.primary)
+                                            .lineLimit(1)
+                                        if isActive {
+                                            Text("Active")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.15))
+                                                .foregroundStyle(.blue)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text("\(thread.messages.count) msgs")
+                                        Text(thread.updatedAt, style: .relative)
+                                        if !thread.compactedSummary.isEmpty {
+                                            Text("Compacted")
+                                                .foregroundStyle(.purple)
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(engine.isGenerating)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                engine.deleteThread(thread)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .searchable(text: $searchText, prompt: "Search chats")
+        .navigationTitle("TensorFold")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    voice.stopSpeaking()
+                    engine.startNewChat(saveCurrent: true)
+                    engine.selectedTab = 2
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                }
+                .disabled(engine.isGenerating)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarNavRow(title: String, icon: String, badge: String?, tag: Int) -> some View {
+        let isSelected = engine.selectedTab == tag
+        Button {
+            dismissKeyboard()
+            engine.selectedTab = tag
+        } label: {
+            HStack {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.blue : Color.primary)
+                Spacer()
+                if let badge = badge {
+                    Text(badge)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(isSelected ? Color.blue.opacity(0.16) : Color.secondary.opacity(0.14))
+                        .foregroundStyle(isSelected ? Color.blue : Color.secondary)
+                        .clipShape(Capsule())
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
 struct ProbeView: View {
     @EnvironmentObject var engine: EngineManager
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private func sizeClassName(_ sc: UserInterfaceSizeClass?) -> String {
+        switch sc {
+        case .regular: return "Regular"
+        case .compact: return "Compact"
+        default: return "Unspecified"
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -43,6 +281,21 @@ struct ProbeView: View {
                     Text("Runs on demand so normal app launch opens directly into Chat.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("Dual Display & Fold Geometry") {
+                    let dm = engine.displayMetrics
+                    LabeledContent("Display Mode", value: dm.postureDescription)
+                    LabeledContent("Active Layout", value: (horizontalSizeClass == .regular || dm.isWideCanvas) ? "2-Pane Dual Display" : "Compact Tabs")
+                    LabeledContent("Window Size", value: "\(Int(dm.width)) x \(Int(dm.height)) pt")
+                    LabeledContent("Size Classes (H / V)", value: "\(sizeClassName(horizontalSizeClass)) / \(sizeClassName(verticalSizeClass))")
+                    if dm.divisionRect != .zero {
+                        let r = dm.divisionRect
+                        LabeledContent("Fold Division Region", value: "x:\(Int(r.minX)) y:\(Int(r.minY)) (\(Int(r.width))x\(Int(r.height)) pt)")
+                    } else {
+                        LabeledContent("Fold Division Region", value: "None (Flat / Single)")
+                    }
+                    LabeledContent("Active Occlusion Regions", value: "\(dm.occlusionCount)")
                 }
 
                 if let p = engine.probe {
@@ -400,13 +653,12 @@ private struct ChatScrollMetrics: Equatable {
 }
 
 struct ChatView: View {
+    var isDualPane: Bool = false
+
     @EnvironmentObject var engine: EngineManager
     @EnvironmentObject var voice: VoiceManager
 
-    @State private var draft = ""
     @State private var allowNextNewline = false
-    @State private var attachedImage: UIImage?
-    @State private var attachedDocument: AttachedDocument?
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
     @State private var showCamera = false
@@ -650,7 +902,8 @@ struct ChatView: View {
                                 .id("chat-bottom")
                         }
                         .padding()
-                        .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
+                        .frame(maxWidth: isDualPane ? 860 : .infinity, minHeight: 200, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, alignment: .center)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             isDraftFocused = false
@@ -711,6 +964,17 @@ struct ChatView: View {
                     }
                 }
 
+                if engine.displayMetrics.hasHorizontalFold && !isDraftFocused {
+                    HStack(spacing: 6) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 44, height: 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(18, engine.displayMetrics.divisionRect.height))
+                    .background(Color.secondary.opacity(0.06))
+                }
+
                 if !engine.statusBanner.isEmpty {
                     HStack(spacing: 6) {
                         ProgressView().scaleEffect(0.75)
@@ -723,7 +987,7 @@ struct ChatView: View {
                     Text(err).font(.caption).foregroundStyle(.red).padding(.horizontal)
                 }
 
-                if let preview = attachedImage {
+                if let preview = engine.composerImage {
                     HStack(spacing: 8) {
                         Image(uiImage: preview)
                             .resizable()
@@ -749,7 +1013,7 @@ struct ChatView: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(engine.visionMaxTokens == tok ? Color.blue : Color.secondary.opacity(0.2))
-                                    .foregroundStyle(engine.visionMaxTokens == tok ? .white : .primary)
+                                    .foregroundStyle(engine.visionMaxTokens == tok ? Color.white : Color.primary)
                                     .clipShape(Capsule())
                                 }
                                 Button("OCR") {
@@ -759,8 +1023,8 @@ struct ChatView: View {
                                             if ocr.isEmpty {
                                                 engine.lastError = "No text detected in photo."
                                             } else {
-                                                let prefix = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\(draft)\n\n"
-                                                draft = "\(prefix)[OCR text from photo]:\n\(ocr)"
+                                                let prefix = engine.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\(engine.composerDraft)\n\n"
+                                                engine.composerDraft = "\(prefix)[OCR text from photo]:\n\(ocr)"
                                             }
                                         }
                                     }
@@ -775,7 +1039,7 @@ struct ChatView: View {
                         }
                         Spacer()
                         Button {
-                            attachedImage = nil
+                            engine.composerImage = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -786,7 +1050,7 @@ struct ChatView: View {
                     .background(.ultraThinMaterial)
                 }
 
-                if let doc = attachedDocument {
+                if let doc = engine.composerDocument {
                     HStack(spacing: 8) {
                         Image(systemName: "doc.text.fill")
                             .font(.title3)
@@ -803,7 +1067,7 @@ struct ChatView: View {
                         }
                         Spacer()
                         Button {
-                            attachedDocument = nil
+                            engine.composerDocument = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -818,15 +1082,22 @@ struct ChatView: View {
             }
             .navigationTitle(engine.loadedModelName == nil ? "TensorFold Chat" : "Qwen4-35B")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: isDualPane) { _, wide in
+                if wide {
+                    showChatHistory = false
+                }
+            }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showChatHistory = true
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
+                if !isDualPane {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showChatHistory = true
+                        } label: {
+                            Image(systemName: "line.3.horizontal")
+                        }
+                        .disabled(engine.isGenerating)
+                        .accessibilityLabel("Chat History")
                     }
-                    .disabled(engine.isGenerating)
-                    .accessibilityLabel("Chat History")
                 }
 
                 ToolbarItemGroup(placement: .keyboard) {
@@ -922,7 +1193,7 @@ struct ChatView: View {
                         }.value
                         await MainActor.run {
                             if let doc = extracted {
-                                attachedDocument = doc
+                                engine.composerDocument = doc
                             } else {
                                 engine.lastError = "Could not extract text from \(url.lastPathComponent)."
                             }
@@ -933,18 +1204,18 @@ struct ChatView: View {
                 }
             }
             .fullScreenCover(isPresented: $showCamera, onDismiss: {
-                if attachedImage == nil {
+                if engine.composerImage == nil {
                     engine.resumeExpertCacheAfterUI()
                 }
             }) {
                 CameraPicker { img in
                     engine.logBreadcrumb("camera_captured \(Int(img.size.width))x\(Int(img.size.height))")
-                    attachedImage = img
+                    engine.composerImage = img
                 }
             }
             .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
             .onChange(of: showPhotoPicker) { _, presented in
-                if !presented && selectedPhotoItem == nil && attachedImage == nil {
+                if !presented && selectedPhotoItem == nil && engine.composerImage == nil {
                     engine.resumeExpertCacheAfterUI()
                 }
             }
@@ -964,7 +1235,7 @@ struct ChatView: View {
                     await MainActor.run {
                         if let img = downsampled {
                             engine.logBreadcrumb("photo_picked \(Int(img.size.width))x\(Int(img.size.height))")
-                            attachedImage = img
+                            engine.composerImage = img
                         } else {
                             engine.lastError = "Could not load selected photo."
                             engine.resumeExpertCacheAfterUI()
@@ -978,7 +1249,7 @@ struct ChatView: View {
 
     private var canSendCurrentDraft: Bool {
         engine.loadedModelName != nil && !engine.isGenerating &&
-            (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil || attachedDocument != nil)
+            (!engine.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || engine.composerImage != nil || engine.composerDocument != nil)
     }
 
     private var composerBar: some View {
@@ -1007,7 +1278,7 @@ struct ChatView: View {
                     Label("Attach PDF / Text File", systemImage: "doc.badge.plus")
                 }
             } label: {
-                Image(systemName: (attachedImage != nil || attachedDocument != nil) ? "paperclip.circle.fill" : "plus.circle")
+                Image(systemName: (engine.composerImage != nil || engine.composerDocument != nil) ? "paperclip.circle.fill" : "plus.circle")
                     .font(.title3)
                     .foregroundStyle(.blue)
             }
@@ -1016,10 +1287,10 @@ struct ChatView: View {
             Button {
                 voice.toggleListening(
                     onTranscript: { partial in
-                        draft = partial
+                        engine.composerDraft = partial
                     },
                     onFinal: { finalText in
-                        draft = finalText
+                        engine.composerDraft = finalText
                         if voice.autoSendAfterDictation && engine.loadedModelName != nil && !engine.isGenerating {
                             sendCurrentDraft()
                         }
@@ -1028,7 +1299,7 @@ struct ChatView: View {
             } label: {
                 Image(systemName: voice.isListening ? "mic.circle.fill" : "mic")
                     .font(.title3)
-                    .foregroundStyle(voice.isListening ? .red : .blue)
+                    .foregroundStyle(voice.isListening ? Color.red : Color.blue)
             }
             .disabled(engine.isGenerating)
 
@@ -1038,7 +1309,7 @@ struct ChatView: View {
 
             TextField(
                 voice.isListening ? "Listening..." : (engine.loadedModelName == nil ? "Load model first..." : "Ask Qwen4..."),
-                text: $draft,
+                text: $engine.composerDraft,
                 axis: .vertical
             )
             .focused($isDraftFocused)
@@ -1058,14 +1329,14 @@ struct ChatView: View {
                 }
                 return .handled
             }
-            .onChange(of: draft) { oldValue, newValue in
+            .onChange(of: engine.composerDraft) { oldValue, newValue in
                 if allowNextNewline {
                     allowNextNewline = false
                     return
                 }
                 // On-screen iOS/iPadOS keyboards insert "\n" with axis: .vertical; treat a single Return press as Send (keep multi-line pastes).
                 if newValue.count == oldValue.count + 1, newValue.hasSuffix("\n") {
-                    draft = String(newValue.dropLast())
+                    engine.composerDraft = String(newValue.dropLast())
                     if canSendCurrentDraft {
                         sendCurrentDraft()
                     }
@@ -1111,12 +1382,12 @@ struct ChatView: View {
             voice.stopListening(triggerFinal: false)
         }
         isPinnedToBottom = true
-        let prompt = draft
-        let img = attachedImage
-        let doc = attachedDocument
-        draft = ""
-        attachedImage = nil
-        attachedDocument = nil
+        let prompt = engine.composerDraft
+        let img = engine.composerImage
+        let doc = engine.composerDocument
+        engine.composerDraft = ""
+        engine.composerImage = nil
+        engine.composerDocument = nil
         engine.sendPrompt(prompt, image: img, document: doc, voice: voice)
     }
 }

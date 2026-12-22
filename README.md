@@ -102,6 +102,7 @@ Find your device UDID with `xcrun devicectl list devices` and pass your Apple Te
 - **Native On-Device Tool Calling:** Parses Qwen4's `<tool_call>` XML format and continues inside the live KV cache across up to 4 tool rounds (`run_javascript` via JavaScriptCore, `get_device_info`, clipboard read/write, local notes, iOS Calendar/Reminders via EventKit, Apple Shortcuts, optional `web_fetch`).
 - **Offline Speech Input & Optional Voice Synthesis:** On-device `SFSpeechRecognizer` + `AVAudioEngine` microphone dictation (plus optional auto-send) and sentence-buffered `AVSpeechSynthesizer` spoken replies.
 - **Full Markdown, Emoji Streaming, Persistent Chat History & Context Compaction:** Incremental UTF-8 byte buffering prevents split multi-byte emojis, `MarkdownMessageView` renders headings, bold/italic, lists, tables, blockquotes, and copyable code blocks, and conversations persist locally with automatic 85% context compaction and one-tap keyboard dismissal.
+- **Native Dual-Display & Foldable Support (iOS 27.1+):** Adapts automatically between compact bottom tabs on outer cover displays and a balanced 2-pane `NavigationSplitView` sidebar (workspace switcher, live engine/KV status, searchable chat history) on unfolded wide displays and iPad Pro, preserves live drafts and attachments across fold transitions, aligns split columns and tabletop flex clearance to iOS 27.1+ `ReservedRegion.Kind.division` fold geometry, and reports live display/fold telemetry in the Probe tab.
 
 ## How a 35B Multimodal Model Fits Inside iPhone & iPad RAM
 
