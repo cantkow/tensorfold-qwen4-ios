@@ -97,6 +97,14 @@ struct ModelsView: View {
     @EnvironmentObject var voice: VoiceManager
     @FocusState private var isFieldFocused: Bool
 
+    private var selectedHfShortName: String {
+        engine.hfRepoId
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/")
+            .last
+            .map(String.init) ?? "Model Pack"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -204,22 +212,44 @@ struct ModelsView: View {
 
                 Section("Download Model Pack from Hugging Face") {
                     ForEach(engine.hfPresets) { preset in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.title).font(.subheadline.bold())
-                                Text(preset.subtitle).font(.caption2).foregroundStyle(.secondary)
+                        let isSelected = engine.hfRepoId.trimmingCharacters(in: .whitespacesAndNewlines) == preset.repo
+                        Button {
+                            engine.hfRepoId = preset.repo
+                            isFieldFocused = false
+                            dismissKeyboard()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isSelected ? Color.blue : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.title)
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.primary)
+                                    Text(preset.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Text("Selected")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.blue.opacity(0.15))
+                                        .foregroundStyle(.blue)
+                                        .clipShape(Capsule())
+                                }
                             }
-                            Spacer()
-                            Button("Select") {
-                                engine.hfRepoId = preset.repo
-                                isFieldFocused = false
-                                dismissKeyboard()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(engine.isDownloading)
                     }
-                    TextField("owner/repo", text: $engine.hfRepoId)
+                    TextField("owner/repo", text: $engine.hfRepoId, axis: .vertical)
+                        .lineLimit(1...2)
+                        .font(.system(.caption, design: .monospaced))
                         .focused($isFieldFocused)
                         .submitLabel(.done)
                         .onSubmit {
@@ -236,19 +266,27 @@ struct ModelsView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    HStack {
-                        Button("Download from Hugging Face") {
-                            isFieldFocused = false
-                            dismissKeyboard()
-                            engine.downloadPackFromHuggingFace()
+                    Button {
+                        isFieldFocused = false
+                        dismissKeyboard()
+                        engine.downloadPackFromHuggingFace()
+                    } label: {
+                        HStack {
+                            Image(systemName: "arrow.down.circle.fill")
+                            Text("Download \(selectedHfShortName)")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(engine.isDownloading || engine.hfRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if engine.isDownloading {
-                            Button("Cancel", role: .destructive) {
-                                engine.cancelDownload()
-                            }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(engine.isDownloading || engine.hfRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if engine.isDownloading {
+                        Button("Cancel Download", role: .destructive) {
+                            engine.cancelDownload()
                         }
+                        .frame(maxWidth: .infinity)
                     }
                 }
 
@@ -263,23 +301,26 @@ struct ModelsView: View {
                         }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    HStack {
-                        Button(engine.isFetchingLanPacks ? "Browsing..." : "Browse LAN Packs") {
-                            isFieldFocused = false
-                            dismissKeyboard()
-                            engine.fetchLanPacks()
+                    Button {
+                        isFieldFocused = false
+                        dismissKeyboard()
+                        engine.fetchLanPacks()
+                    } label: {
+                        HStack {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                            Text(engine.isFetchingLanPacks ? "Browsing LAN Packs..." : "Browse LAN Packs")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(engine.isFetchingLanPacks || engine.downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        if engine.isDownloading {
-                            Button("Cancel", role: .destructive) {
-                                engine.cancelDownload()
-                            }
-                        }
+                        .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(engine.isFetchingLanPacks || engine.downloadURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
                     if engine.isDownloading {
                         ProgressView(value: engine.downloadProgress)
+                        Button("Cancel Download", role: .destructive) {
+                            engine.cancelDownload()
+                        }
+                        .frame(maxWidth: .infinity)
                     }
                     if !engine.downloadStatus.isEmpty {
                         Text(engine.downloadStatus)
@@ -288,24 +329,34 @@ struct ModelsView: View {
                     }
                     if !engine.lanPacks.isEmpty {
                         ForEach(engine.lanPacks) { pack in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(pack.name).font(.subheadline.bold())
-                                    Text(String(format: "%.2f GiB - %@ (%d files)%@", Double(pack.total_bytes) / (1024*1024*1024), pack.format, pack.file_count, pack.has_vision ? " - Vision" : ""))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                            let installed = engine.localModels.contains { $0.name == pack.name }
+                            Button {
+                                isFieldFocused = false
+                                dismissKeyboard()
+                                engine.downloadLanPack(pack)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: installed ? "arrow.clockwise.circle.fill" : "arrow.down.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(engine.isDownloading ? Color.secondary : Color.blue)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pack.name)
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(.primary)
+                                        Text(String(format: "%.2f GiB - %@ (%d files)%@", Double(pack.total_bytes) / (1024*1024*1024), pack.format, pack.file_count, pack.has_vision ? " - Vision" : ""))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(installed ? "Verify" : "Download")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(engine.isDownloading ? Color.secondary : Color.blue)
                                 }
-                                Spacer()
-                                let installed = engine.localModels.contains { $0.name == pack.name }
-                                Button(installed ? "Resume/Verify" : "Download") {
-                                    isFieldFocused = false
-                                    dismissKeyboard()
-                                    engine.downloadLanPack(pack)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(engine.isDownloading)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .disabled(engine.isDownloading)
                         }
                     } else {
                         Button("Download Default LAN Pack") {
